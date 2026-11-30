@@ -1,0 +1,52 @@
+# homedeck dashboard. Install to /etc/systemd/system/homedeck.service (see README).
+# Optional settings (HOMEDECK_TOKEN, PORT, HOST, DOCKER_URL, ALLOWED_HOSTS) go in
+# /etc/default/homedeck, mode 600.
+[Unit]
+Description=homedeck dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=homedeck
+Group=homedeck
+WorkingDirectory=/opt/homedeck
+Environment=HOST=0.0.0.0
+Environment=PORT=3000
+Environment=CONFIG=/opt/homedeck/config/config.json
+EnvironmentFile=-/etc/default/homedeck
+ExecStart=/opt/homedeck/homedeck
+Restart=on-failure
+RestartSec=5
+# Keep the Pi's RAM for Home Assistant. Raspberry Pi OS boots with cgroup_disable=memory, so
+# MemoryMax is not enforced there; LimitAS (address-space rlimit) works without cgroups.
+Environment=MALLOC_ARENA_MAX=2
+MemoryMax=64M
+MemorySwapMax=0
+LimitAS=1G
+# Sandbox: read-only system, writable only for the config directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/homedeck/config
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+[package]
+name = "homedeck"
+version = "0.2.0"
+edition = "2021"
+description = "A small self-hosted homelab dashboard"
+license = "MIT"
+authors = ["nvmchris"]
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "signal"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
