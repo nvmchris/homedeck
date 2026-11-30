@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert");
 const http = require("node:http");
 const { server } = require("../server.js");
+const metrics = require("../metrics.js");
 
 const get = (port, path, headers = {}) =>
   new Promise((resolve, reject) => {
@@ -13,6 +14,18 @@ const get = (port, path, headers = {}) =>
     req.on("error", reject);
     req.end();
   });
+
+const getBody = (port, path, headers = {}) =>
+  new Promise((resolve, reject) => {
+    http.get({ port, host: "127.0.0.1", path, headers }, (res) => {
+      let body = "";
+      res.setEncoding("utf8").on("data", (c) => (body += c)).on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    }).on("error", reject);
+  });
+
+test("metrics label escaping", () => {
+  assert.strictEqual(metrics.escapeLabel('a\\b"c\nd'), 'a\\\\b\\"c\\nd');
+});
 
 test("server", async (t) => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -44,6 +57,29 @@ test("server", async (t) => {
     assert.match(login.headers["set-cookie"][0], /^homedeck_token=s3cret; HttpOnly/);
     // Lax + Max-Age: the cookie must survive a link from project-hub and a browser restart.
     assert.match(login.headers["set-cookie"][0], /SameSite=Lax; Max-Age=31536000/);
+    delete process.env.HOMEDECK_TOKEN;
+  });
+
+  await t.test("/healthz works without the token but still checks Host", async () => {
+    process.env.HOMEDECK_TOKEN = "s3cret";
+    const ok = await getBody(port, "/healthz");
+    assert.strictEqual(ok.status, 200);
+    assert.deepStrictEqual(JSON.parse(ok.body), { status: "ok" });
+    assert.strictEqual((await get(port, "/healthz", { Host: "evil.example.com" })).statusCode, 403);
+    delete process.env.HOMEDECK_TOKEN;
+  });
+
+  await t.test("/metrics needs the token when set and counts requests with bounded routes", async () => {
+    process.env.HOMEDECK_TOKEN = "s3cret";
+    assert.strictEqual((await get(port, "/metrics")).statusCode, 401);
+    await get(port, "/random-path-12345", { Authorization: "Bearer s3cret" });
+    const res = await getBody(port, "/metrics", { Authorization: "Bearer s3cret" });
+    assert.strictEqual(res.status, 200);
+    assert.match(res.headers["content-type"], /^text\/plain; version=0\.0\.4/);
+    assert.match(res.body, /homedeck_http_requests_total\{route="other",method="GET",status="404"\} \d+/);
+    assert.match(res.body, /homedeck_http_request_duration_seconds_bucket\{route="other",le="\+Inf"\}/);
+    assert.match(res.body, /homedeck_build_info\{version="[^"]+"\} 1/);
+    assert.ok(!res.body.includes("random-path-12345"));
     delete process.env.HOMEDECK_TOKEN;
   });
 });
