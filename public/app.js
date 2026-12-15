@@ -3,6 +3,18 @@ const $ = (id) => document.getElementById(id);
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
+// Config values end up in href/src/style attributes: only allow http(s) URLs (no javascript:,
+// data:, ...) and plain CSS colours. Returns "" when the value is not safe.
+function safeUrl(u) {
+  try {
+    const url = new URL(String(u), location.href);
+    return url.protocol === "http:" || url.protocol === "https:" ? esc(url.href) : "";
+  } catch {
+    return "";
+  }
+}
+const safeColor = (c) => (/^(#[0-9a-f]{3,8}|[a-z]{3,20})$/i.test(String(c ?? "")) ? c : "");
+
 async function getJson(url) {
   const res = await fetch(url);
   const data = await res.json();
@@ -114,7 +126,7 @@ async function loadWeather() {
       <div class="icon">${now.icon}</div>
       <div>
         <div class="temp">${Math.round(c.temperature_2m)}${esc(w.unit)}</div>
-        <div class="desc">${now.text} · feels ${Math.round(c.apparent_temperature)}° · 💧 ${c.relative_humidity_2m}% · 💨 ${Math.round(c.wind_speed_10m)} km/h</div>
+        <div class="desc">${now.text} · feels ${Math.round(c.apparent_temperature)}° · 💧 ${esc(c.relative_humidity_2m)}% · 💨 ${Math.round(c.wind_speed_10m)} km/h</div>
       </div>
     </div>
     <div class="forecast">
@@ -142,7 +154,7 @@ async function loadCalendar() {
         <div class="when"><small>${today ? "Today" : d.toLocaleDateString([], { month: "short" })}</small><b>${d.getDate()}</b></div>
         <div class="what">
           <div>${esc(e.title)}</div>
-          <div class="meta"><i style="${e.color ? `background:${esc(e.color)}` : ""}"></i>${time}${e.calendar ? ` · ${esc(e.calendar)}` : ""}</div>
+          <div class="meta"><i style="${safeColor(e.color) ? `background:${safeColor(e.color)}` : ""}"></i>${time}${e.calendar ? ` · ${esc(e.calendar)}` : ""}</div>
         </div>
       </li>`;
     })
@@ -151,11 +163,11 @@ async function loadCalendar() {
 
 // ---------- services ----------
 
-const icon = (i) => (!i ? "🔗" : /[/.]/.test(i) ? `<img src="${esc(i)}" alt="">` : esc(i));
+const icon = (i) => (!i ? "🔗" : /[/.]/.test(i) ? (safeUrl(i) ? `<img src="${safeUrl(i)}" alt="">` : "🔗") : esc(i));
 
 function statusBadge(s) {
   if (!s) return "";
-  return `<span class="status"><span class="dot ${s.up ? "up" : "down"}"></span>${s.up ? `${s.ms} ms` : "offline"}</span>`;
+  return `<span class="status"><span class="dot ${s.up ? "up" : "down"}"></span>${s.up ? `${esc(s.ms)} ms` : "offline"}</span>`;
 }
 
 async function loadServices() {
@@ -167,7 +179,7 @@ async function loadServices() {
         <div class="tiles">
           ${g.items
             .map(
-              (s) => `<a class="tile" href="${esc(s.url)}" target="_blank" rel="noopener">
+              (s) => `<a class="tile" ${safeUrl(s.url) ? `href="${safeUrl(s.url)}" target="_blank" rel="noopener noreferrer"` : ""}>
                 <div class="icon">${icon(s.icon)}</div>
                 <div class="info">
                   <div class="name">${esc(s.name)}</div>
