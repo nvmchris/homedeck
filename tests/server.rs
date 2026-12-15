@@ -385,3 +385,47 @@ async fn calendar_events_redirect_and_limits() {
     let starts: Vec<_> = ev.iter().map(|e| e["start"].as_str().unwrap()).collect();
     assert!(starts.windows(2).all(|w| w[0] <= w[1]));
 }
+
+#[tokio::test]
+async fn healthz_needs_no_token_but_checks_host() {
+    let env = start(|s, _| s.token = Some("s3cret".into())).await;
+    let ok = get_(env.port, "/healthz").await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json(), json!({ "status": "ok" }));
+    let bad = raw(env.port, "GET", "/healthz", &[("Host", "evil.example.com")]).await;
+    assert_eq!(bad.status, 403);
+}
+
+#[tokio::test]
+async fn metrics_need_token_and_use_bounded_routes() {
+    let env = start(|s, _| s.token = Some("s3cret".into())).await;
+    let auth = [("Authorization", "Bearer s3cret")];
+    assert_eq!(get_(env.port, "/metrics").await.status, 401);
+    raw(env.port, "GET", "/random-path-12345", &auth).await;
+    let r = raw(env.port, "GET", "/metrics", &auth).await;
+    assert_eq!(r.status, 200);
+    assert!(r.head.contains("content-type: text/plain; version=0.0.4"));
+    assert!(r
+        .body
+        .contains(r#"homedeck_http_requests_total{route="other",method="GET",status="404"} 1"#));
+    assert!(r
+        .body
+        .contains(r#"homedeck_http_request_duration_seconds_bucket{route="other",le="+Inf"}"#));
+    assert!(r.body.contains(r#"homedeck_build_info{version=""#));
+    assert!(!r.body.contains("random-path-12345"));
+}
+
+#[tokio::test]
+async fn metrics_record_service_status() {
+    let env = start(|_, _| {}).await;
+    let m = env.mock;
+    env.write_config(&json!({ "services": [{ "group": "G", "items": [
+        { "name": "up", "url": format!("http://127.0.0.1:{m}/up") },
+        { "name": "broken", "url": format!("http://127.0.0.1:{m}/broken") },
+    ]}]}));
+    get_(env.port, "/api/services").await;
+    let body = get_(env.port, "/metrics").await.body;
+    assert!(body.contains(r#"homedeck_service_up{group="G",name="up"} 1"#));
+    assert!(body.contains(r#"homedeck_service_up{group="G",name="broken"} 0"#));
+    assert!(body.contains(r#"homedeck_service_latency_seconds{group="G",name="up"}"#));
+}

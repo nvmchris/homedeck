@@ -2,6 +2,7 @@
 
 mod api;
 mod calendar;
+mod metrics;
 mod net;
 mod system;
 
@@ -28,6 +29,14 @@ const DEFAULT_HOSTS: [&str; 4] = [
     "homepi.tail2970c8.ts.net",
     "nvmchris.duckdns.org",
 ];
+const API_PATHS: [&str; 6] = [
+    "/api/config",
+    "/api/system",
+    "/api/docker",
+    "/api/services",
+    "/api/weather",
+    "/api/calendar",
+];
 const WEATHER_URL: &str = "https://api.open-meteo.com/v1/forecast";
 // Same characters JavaScript's encodeURIComponent leaves alone.
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -53,6 +62,7 @@ pub struct State {
     pub weather_url: String,
     net: net::Net,
     cpu: Mutex<Option<(u64, u64)>>,
+    metrics: metrics::Metrics,
 }
 
 impl State {
@@ -66,6 +76,7 @@ impl State {
             weather_url: WEATHER_URL.into(),
             net: net::Net::new(),
             cpu: Mutex::new(None),
+            metrics: metrics::Metrics::default(),
         }
     }
 
@@ -110,7 +121,16 @@ pub fn app(state: Arc<State>) -> Router {
 }
 
 async fn handle(AxState(state): AxState<Arc<State>>, req: Request) -> Response {
-    let mut res = route(state, req).await;
+    // Every response, including host/auth rejections, is counted.
+    let start = std::time::Instant::now();
+    let path = req.uri().path().to_owned();
+    let method = req.method().as_str().to_owned();
+    let mut res = route(state.clone(), req).await;
+    let status = res.status().as_u16();
+    let route = metrics::route_label(&path, status, &API_PATHS);
+    state
+        .metrics
+        .observe_request(route, &method, status, start.elapsed().as_secs_f64());
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
@@ -213,6 +233,10 @@ async fn route(state: Arc<State>, req: Request) -> Response {
     if path.starts_with("//") {
         return text(StatusCode::BAD_REQUEST, "Bad request");
     }
+    // Liveness probe: before auth (probes carry no token) but after the Host check.
+    if path == "/healthz" {
+        return json_reply(StatusCode::OK, &json!({ "status": "ok" }));
+    }
     if let Some(token) = &state.token {
         let query: HashMap<String, String> =
             serde_urlencoded::from_str(req.uri().query().unwrap_or("")).unwrap_or_default();
@@ -238,6 +262,10 @@ async fn route(state: Arc<State>, req: Request) -> Response {
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
     }
+    if path == "/metrics" {
+        let body = state.metrics.render();
+        return reply(StatusCode::OK, body, "text/plain; version=0.0.4");
+    }
     if let Some(res) = api_route(&state, &path).await {
         return res;
     }
@@ -245,24 +273,20 @@ async fn route(state: Arc<State>, req: Request) -> Response {
 }
 
 async fn api_route(state: &Arc<State>, path: &str) -> Option<Response> {
-    if !matches!(
-        path,
-        "/api/config"
-            | "/api/system"
-            | "/api/docker"
-            | "/api/services"
-            | "/api/weather"
-            | "/api/calendar"
-    ) {
+    if !API_PATHS.contains(&path) {
         return None;
     }
     let result = match state.load_config() {
         Ok(c) => match path {
             "/api/config" => Ok(api::config(&c)),
             "/api/system" => Ok(api::system(state, &c).await),
-            "/api/docker" => api::docker(state, &c).await,
+            "/api/docker" => api::docker(state, &c)
+                .await
+                .inspect_err(|_| state.metrics.upstream_error("docker")),
             "/api/services" => Ok(api::services(state, &c).await),
-            "/api/weather" => api::weather(state, &c).await,
+            "/api/weather" => api::weather(state, &c)
+                .await
+                .inspect_err(|_| state.metrics.upstream_error("weather")),
             _ => Ok(api::calendar(state, &c).await),
         },
         Err(e) => Err(e),

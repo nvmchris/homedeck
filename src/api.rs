@@ -98,6 +98,7 @@ pub async fn services(state: &std::sync::Arc<State>, c: &Value) -> Value {
         for item in group["items"].as_array().into_iter().flatten() {
             let state = state.clone();
             let item = item.clone();
+            let group_name = group["group"].as_str().unwrap_or("").to_owned();
             tasks.push(tokio::spawn(async move {
                 let mut item = item;
                 let status = match item["url"].as_str().filter(|u| !u.is_empty()) {
@@ -117,6 +118,13 @@ pub async fn services(state: &std::sync::Arc<State>, c: &Value) -> Value {
                     }
                     _ => Value::Null,
                 };
+                // Mirror the latest (possibly cached) result; /metrics itself never pings.
+                if let Some(up) = status["up"].as_bool() {
+                    let name = item["name"].as_str().or(item["url"].as_str()).unwrap_or("");
+                    state
+                        .metrics
+                        .record_service(&group_name, name, up, status["ms"].as_u64());
+                }
                 if let Some(o) = item.as_object_mut() {
                     o.insert("status".into(), status);
                 }
@@ -271,6 +279,7 @@ pub async fn calendar(state: &std::sync::Arc<State>, c: &Value) -> Value {
                         })
                         .collect(),
                     Err(err) => {
+                        state.metrics.upstream_error("calendar");
                         eprintln!(
                             "Calendar \"{}\": {err}",
                             feed["name"].as_str().unwrap_or("")
