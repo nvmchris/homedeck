@@ -7,6 +7,7 @@ const net = require("node:net");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const metrics = require("./metrics");
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || undefined; // unset: all interfaces
@@ -147,6 +148,15 @@ async function system(config) {
 // DOCKER_URL (env) or docker.url (config) point at a docker-socket-proxy over HTTP;
 // otherwise the Unix socket is used.
 async function docker(config) {
+  try {
+    return await dockerContainers(config);
+  } catch (err) {
+    metrics.upstreamError("docker");
+    throw err;
+  }
+}
+
+async function dockerContainers(config) {
   const base = process.env.DOCKER_URL || config.docker?.url;
   const res = base
     ? await request(new URL("/containers/json?all=true", base).href)
@@ -181,10 +191,12 @@ async function services(config) {
     groups.map(async (group) => ({
       ...group,
       items: await Promise.all(
-        (group.items || []).map(async (item) => ({
-          ...item,
-          status: item.ping === false || !item.url ? null : await cached(`ping:${item.url}`, 30_000, () => ping(item.url, item.insecureTls === true)),
-        }))
+        (group.items || []).map(async (item) => {
+          const status = item.ping === false || !item.url ? null : await cached(`ping:${item.url}`, 30_000, () => ping(item.url, item.insecureTls === true));
+          // Mirror the latest (possibly cached) result; /metrics itself never pings.
+          if (status) metrics.recordService(group.group || "", item.name || item.url, status.up, status.ms);
+          return { ...item, status };
+        })
       ),
     }))
   );
@@ -205,9 +217,15 @@ async function weather(config) {
     temperature_unit: w.unit === "fahrenheit" ? "fahrenheit" : "celsius",
   });
   return cached(`weather:${params}`, 10 * 60_000, async () => {
-    const res = await request(`https://api.open-meteo.com/v1/forecast?${params}`);
-    if (res.status !== 200) throw new Error(`Open-Meteo returned ${res.status}`);
-    const data = JSON.parse(res.body);
+    let data;
+    try {
+      const res = await request(`https://api.open-meteo.com/v1/forecast?${params}`);
+      if (res.status !== 200) throw new Error(`Open-Meteo returned ${res.status}`);
+      data = JSON.parse(res.body);
+    } catch (err) {
+      metrics.upstreamError("weather");
+      throw err;
+    }
     return {
       name: w.name,
       unit: data.current_units.temperature_2m,
@@ -296,6 +314,7 @@ async function calendar(config) {
           )
         )
         .catch((err) => {
+          metrics.upstreamError("calendar");
           console.error(`Calendar "${name}": ${err.message}`);
           return [];
         })
@@ -354,7 +373,19 @@ function requestToken(req, query) {
 
 // ---------- http server ----------
 
+// Wraps dispatch() so every response, including host/auth rejections, is counted.
 function handle(req, res) {
+  const start = process.hrtime.bigint();
+  res.on("finish", () => {
+    let pathname = "";
+    try { pathname = new URL(req.url, "http://localhost").pathname; } catch {}
+    const label = metrics.routeLabel(pathname, res.statusCode, Object.keys(api));
+    metrics.observeRequest(label, req.method, res.statusCode, Number(process.hrtime.bigint() - start) / 1e9);
+  });
+  return dispatch(req, res);
+}
+
+function dispatch(req, res) {
   return (async () => {
     if (!hostAllowed(req.headers.host)) return send(res, 403, "Forbidden host", "text/plain");
     let url;
@@ -364,6 +395,8 @@ function handle(req, res) {
       return send(res, 400, "Bad request", "text/plain");
     }
     const { pathname } = url;
+    // Liveness probe: before auth (Docker/Prometheus probes carry no token) but after the Host check.
+    if (pathname === "/healthz") return send(res, 200, JSON.stringify({ status: "ok" }));
     const token = process.env.HOMEDECK_TOKEN;
     if (token) {
       const queryToken = url.searchParams.get("token");
@@ -374,6 +407,7 @@ function handle(req, res) {
         return res.end();
       }
     }
+    if (pathname === "/metrics") return send(res, 200, metrics.render(), "text/plain; version=0.0.4");
     const handler = api[pathname];
     if (handler) {
       try {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- `GET /healthz` liveness endpoint (no token needed, Host allow-list still applies) and a Docker `HEALTHCHECK`.
+- `GET /metrics` Prometheus endpoint (request counts and durations, service up/latency, upstream errors, process stats, build info). Requires `HOMEDECK_TOKEN` when set.
+
 ### Fixed
 - Opening homedeck from project-hub or after a browser restart no longer shows
   Unauthorized: the token cookie is now `SameSite=Lax` and kept for a year.

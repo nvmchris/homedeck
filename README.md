@@ -58,6 +58,20 @@ See [config.example.json](config.example.json).
 | `calendars[]` | `{ "name", "url", "color" }` ICS feed URLs |
 | `calendarDays` / `calendarLimit` | How far ahead to look and how many events to show |
 
+## Health and metrics
+
+- `GET /healthz` returns `{"status":"ok"}`. It needs no token (for Docker and probes) but the `Host` allow-list still applies. The Docker image uses it for its `HEALTHCHECK` via `127.0.0.1`; if you set `HOST` to a specific non-loopback address, the check will fail.
+- `GET /metrics` serves Prometheus text format. It is protected by `HOMEDECK_TOKEN` when set (send `Authorization: Bearer <token>`). Service up/latency come from the latest status checks (made when the dashboard loads); `/metrics` never triggers checks.
+
+```yaml
+scrape_configs:
+  - job_name: homedeck
+    authorization:
+      credentials: <HOMEDECK_TOKEN>
+    static_configs:
+      - targets: ["localhost:3000"]
+```
+
 ## Notes
 
 - TLS certificates are verified. For self-signed targets set `"insecureTls": true` on that service or calendar (a warning is logged). Status checks count any HTTP answer below 500 as "up".
