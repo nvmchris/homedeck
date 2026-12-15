@@ -1,4 +1,4 @@
-FROM node:22-alpine
+FROM node:26-alpine
 WORKDIR /app
 COPY server.js metrics.js config.example.json ./
 COPY public ./public
