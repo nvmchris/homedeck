@@ -128,8 +128,9 @@ scrape_configs:
 - TLS certificates are verified. For self-signed targets set `"insecureTls": true` on that service or calendar (a warning is logged). Status checks count any HTTP answer below 500 as "up".
 - Only `http://` and `https://` URLs are fetched. Status checks never follow redirects; calendar feeds follow at most one. Responses are capped at 5 MB.
 - Weather is cached for 10 minutes, calendars for 15, status checks for 30 seconds.
-- Recurring events support `FREQ` (daily/weekly/monthly/yearly), `INTERVAL`, `COUNT` and `UNTIL`;
-  rules like `BYDAY` and exceptions (`EXDATE`) are not expanded.
+- Recurring events support `FREQ` (daily/weekly/monthly/yearly), `INTERVAL`, `COUNT`, `UNTIL`, `WKST`,
+  `BYDAY`, `EXDATE`, moved/cancelled instances and `TZID` (needs the system `zoneinfo`). What is not
+  supported (e.g. `BYMONTHDAY`, `BYSETPOS`) is listed at the top of `src/calendar.rs`.
 - Disk usage reads `statvfs` of each `system.disks[].path`.
 
 Owner: nvmchris

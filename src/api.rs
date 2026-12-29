@@ -1,7 +1,7 @@
 //! The JSON widgets behind /api/*.
 
 use crate::{
-    calendar::{occurrences, parse_ics},
+    calendar::{occurrences, parse_ics, FEED_BUDGET},
     net::Opts,
     system, State,
 };
@@ -260,24 +260,35 @@ pub async fn calendar(state: &std::sync::Arc<State>, c: &Value) -> Value {
                     )
                     .await;
                 match text {
-                    Ok(text) => parse_ics(text.as_str().unwrap_or(""))
-                        .iter()
-                        .flat_map(|ev| {
-                            let title = ev.title.clone().unwrap_or_else(|| "(no title)".into());
-                            occurrences(ev, from, to).into_iter().map(move |start| {
+                    Ok(text) => {
+                        let events = parse_ics(text.as_str().unwrap_or(""));
+                        let mut budget = FEED_BUDGET;
+                        let mut found: Vec<_> = events
+                            .iter()
+                            .flat_map(|ev| {
+                                // Only the first `limit` of each event can make the cut.
+                                occurrences(ev, from, to, &mut budget)
+                                    .into_iter()
+                                    .take(limit)
+                                    .map(move |start| (start, ev))
+                            })
+                            .collect();
+                        found.sort_by_key(|(start, _)| *start);
+                        found
+                            .into_iter()
+                            .take(limit)
+                            .map(|(start, ev)| {
+                                let title = ev.title.as_deref().unwrap_or("(no title)");
                                 let mut e = Map::new();
                                 e.insert("title".into(), json!(title));
                                 e.insert("start".into(), json!(iso(start)));
                                 e.insert("allDay".into(), json!(ev.all_day));
+                                e.insert("calendar".into(), feed["name"].clone());
+                                e.insert("color".into(), feed["color"].clone());
                                 (start, e)
                             })
-                        })
-                        .map(|(start, mut e)| {
-                            e.insert("calendar".into(), feed["name"].clone());
-                            e.insert("color".into(), feed["color"].clone());
-                            (start, e)
-                        })
-                        .collect(),
+                            .collect()
+                    }
                     Err(err) => {
                         state.metrics.upstream_error("calendar");
                         eprintln!(
