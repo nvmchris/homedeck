@@ -147,9 +147,12 @@ async function loadCalendar() {
   if (!events.length) return ($("events").innerHTML = `<li class="muted">Nothing coming up.</li>`);
   $("events").innerHTML = events
     .map((e) => {
-      const d = new Date(e.start);
+      const start = new Date(e.start);
+      // Still running events that began on an earlier day are listed under today.
+      const ongoing = start < new Date().setHours(0, 0, 0, 0);
+      const d = ongoing ? new Date() : start;
       const today = new Date().toDateString() === d.toDateString();
-      const time = e.allDay ? "All day" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const time = e.allDay ? "All day" : ongoing ? "Ongoing" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       return `<li>
         <div class="when"><small>${today ? "Today" : d.toLocaleDateString([], { month: "short" })}</small><b>${d.getDate()}</b></div>
         <div class="what">

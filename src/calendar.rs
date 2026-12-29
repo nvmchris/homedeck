@@ -6,6 +6,11 @@
 //! (IANA names, read from the system zoneinfo). Times without "Z" or with an
 //! unknown TZID are server-local.
 //!
+//! An event is found while it overlaps the range, using DTEND (exclusive) or
+//! DURATION. All-day events and the weeks and days of a DURATION count calendar
+//! days, so they keep them across daylight saving switches. A missing, invalid or
+//! negative end means only the start counts (all-day events: one day).
+//!
 //! Not supported:
 //! - BYMONTHDAY, BYMONTH, BYSETPOS, BYYEARDAY, BYWEEKNO, BYHOUR, BYMINUTE,
 //!   BYSECOND and yearly BYDAY: such rules repeat on DTSTART's date only
@@ -15,7 +20,8 @@
 //! Monthly/yearly rules without BYDAY move a missing day (31st, 29 February) to
 //! the end of the month, although RFC 5545 would skip it.
 //!
-//! Feeds are untrusted: events, expansion work, zones and title length are capped.
+//! Feeds are untrusted: events, expansion work, zones, title length and event
+//! length (100 years) are capped.
 
 use chrono::{
     DateTime, Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc,
@@ -34,6 +40,8 @@ const MAX_PER_EVENT: u32 = 5000;
 /// The same, summed over all events of one feed.
 // shortcut: later events of a pathological feed are cut off silently, log it if that ever happens.
 pub const FEED_BUDGET: u32 = 2_000_000;
+/// Longest event, about 100 years. Longer ones are cut to this.
+const MAX_LENGTH_DAYS: u64 = 36_525;
 
 #[derive(Debug, Clone)]
 enum Zone {
@@ -123,11 +131,98 @@ struct Time {
     utc: DateTime<Utc>,
 }
 
+/// How long an event lasts: calendar days on its own clock, then exact time.
+#[derive(Debug, Clone, Copy, Default)]
+struct Length {
+    days: u64,
+    time: TimeDelta,
+}
+
+impl Length {
+    fn new(days: u64, seconds: u64) -> Length {
+        let max_seconds = MAX_LENGTH_DAYS * 86_400;
+        Length {
+            days: days.min(MAX_LENGTH_DAYS),
+            time: TimeDelta::seconds(seconds.min(max_seconds) as i64),
+        }
+    }
+
+    /// The length given by DTEND or else DURATION, ignoring unusable values.
+    fn of(start: &Time, end: Option<Time>, duration: Option<Length>) -> Length {
+        let from_end = end
+            .filter(|end| end.all_day == start.all_day)
+            .and_then(|end| {
+                let length = if start.all_day {
+                    let days = (end.wall.date() - start.wall.date()).num_days();
+                    Length::new(u64::try_from(days).ok()?, 0)
+                } else {
+                    let seconds = (end.utc - start.utc).num_seconds();
+                    Length::new(0, u64::try_from(seconds).ok()?)
+                };
+                (!length.is_zero()).then_some(length)
+            });
+        // All-day events only take whole days, and last one without a usable end.
+        let duration = duration.filter(|d| !start.all_day || (d.days > 0 && d.time.is_zero()));
+        from_end.or(duration).unwrap_or(Length {
+            days: start.all_day.into(),
+            ..Length::default()
+        })
+    }
+
+    fn is_zero(&self) -> bool {
+        self.days == 0 && self.time.is_zero()
+    }
+}
+
+/// Parse a non-negative DURATION such as P2W, P1DT12H or PT30M.
+fn parse_duration(value: &str) -> Option<Length> {
+    let value = value.strip_prefix('+').unwrap_or(value).strip_prefix('P')?;
+    let (date, time) = match value.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (value, None),
+    };
+    let number = |digits: &str| {
+        digits
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| digits.parse::<u64>().ok())
+            .flatten()
+    };
+    let days = if date.is_empty() {
+        time?;
+        0
+    } else if let Some(weeks) = date.strip_suffix('W') {
+        if time.is_some() {
+            return None;
+        }
+        number(weeks)?.saturating_mul(7)
+    } else {
+        number(date.strip_suffix('D')?)?
+    };
+    let mut seconds = 0u64;
+    if let Some(mut rest) = time {
+        if rest.is_empty() {
+            return None;
+        }
+        for (unit, size) in [('H', 3600), ('M', 60), ('S', 1)] {
+            if let Some((digits, tail)) = rest.split_once(unit) {
+                seconds = seconds.saturating_add(number(digits)?.saturating_mul(size));
+                rest = tail;
+            }
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+    }
+    Some(Length::new(days, seconds))
+}
+
 #[derive(Debug, Clone)]
 pub struct Event {
     pub title: Option<String>,
     pub all_day: bool,
     start: Time,
+    length: Length,
     rrule: Option<HashMap<String, String>>,
     /// Instances removed by EXDATE or replaced by a RECURRENCE-ID event.
     skip: HashSet<DateTime<Utc>>,
@@ -232,6 +327,8 @@ pub fn parse_ics(text: &str) -> Vec<Event> {
         uid: Option<String>,
         title: Option<String>,
         start: Option<Time>,
+        end: Option<Time>,
+        duration: Option<Length>,
         rrule: Option<HashMap<String, String>>,
         skip: HashSet<DateTime<Utc>>,
         skip_days: HashSet<NaiveDate>,
@@ -266,6 +363,7 @@ pub fn parse_ics(text: &str) -> Vec<Event> {
             let event = Event {
                 title: ev.title,
                 all_day: start.all_day,
+                length: Length::of(&start, ev.end, ev.duration),
                 start,
                 rrule: ev.rrule.filter(|_| master),
                 skip: ev.skip,
@@ -291,6 +389,8 @@ pub fn parse_ics(text: &str) -> Vec<Event> {
                     ev.title = Some(unescape(value).chars().take(MAX_TITLE_CHARS).collect())
                 }
                 "DTSTART" => ev.start = time(value),
+                "DTEND" => ev.end = time(value),
+                "DURATION" => ev.duration = parse_duration(value),
                 "RECURRENCE-ID" => ev.recurrence_id = time(value),
                 "STATUS" => ev.cancelled = value == "CANCELLED",
                 "EXDATE" => {
@@ -446,7 +546,8 @@ fn period(
     )
 }
 
-/// Occurrences of `ev` within [from, to]. `budget` limits the work over many events.
+/// Starts of the occurrences of `ev` that begin by `to` and either begin at or
+/// after `from` or are still running then. `budget` limits the work over many events.
 pub fn occurrences(
     ev: &Event,
     from: DateTime<Utc>,
@@ -455,8 +556,18 @@ pub fn occurrences(
 ) -> Vec<DateTime<Utc>> {
     let start = &ev.start;
     let first_day = start.wall.date();
+    let Length { days: whole, time } = ev.length;
+    let runs_at_from = |day: NaiveDate| {
+        day.checked_add_days(Days::new(whole))
+            .and_then(|last| start.zone.to_utc(last.and_time(start.wall.time())))
+            .and_then(|end| end.checked_add_signed(time))
+            .is_some_and(|end| end > from)
+    };
     let shown = |day: NaiveDate, at: DateTime<Utc>| {
-        at >= from && at <= to && !ev.skip.contains(&at) && !ev.skip_days.contains(&day)
+        at <= to
+            && (at >= from || runs_at_from(day))
+            && !ev.skip.contains(&at)
+            && !ev.skip_days.contains(&day)
     };
     let Some(rule) = &ev.rrule else {
         return if shown(first_day, start.utc) {
@@ -489,7 +600,12 @@ pub fn occurrences(
         .unwrap_or(Weekday::Mon);
     let by_day = by_day(rule, freq);
     // Days well before the window (and UNTIL) are only counted, not converted to UTC.
-    let near = until.map_or(from, |u| u.min(from)).date_naive();
+    // Instances starting up to one event length before the window may still run.
+    let length_days = TimeDelta::days(whole as i64 + time.num_days() + 1);
+    let earliest = from
+        .checked_sub_signed(length_days)
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let near = until.map_or(earliest, |u| u.min(earliest)).date_naive();
     let near = near.checked_sub_days(Days::new(2)).unwrap_or(near);
 
     let mut out = Vec::new();
@@ -743,5 +859,166 @@ mod tests {
         assert_eq!(budget, 0);
         let long = event(&format!("SUMMARY:{}\nDTSTART:20260101", "x".repeat(10_000)));
         assert_eq!(parse_ics(&long)[0].title.as_ref().unwrap().len(), 500);
+    }
+
+    /// Starts of what a range beginning at local midnight of `from` shows, as local "MM-DD".
+    fn running(ics: &str, from: &str) -> Vec<String> {
+        let midnight = |d: NaiveDate| Zone::Local.to_utc(d.and_hms_opt(0, 0, 0).unwrap());
+        let day: NaiveDate = from.parse().unwrap();
+        let from = midnight(day).unwrap();
+        let to = midnight(day + Days::new(14)).unwrap();
+        let mut budget = FEED_BUDGET;
+        let mut all: Vec<_> = parse_ics(ics)
+            .iter()
+            .flat_map(|ev| occurrences(ev, from, to, &mut budget))
+            .collect();
+        all.sort();
+        all.iter()
+            .map(|d| d.with_timezone(&Local).format("%m-%d").to_string())
+            .collect()
+    }
+
+    /// Whether an event with these lines is shown in a range starting 2026-03-10 UTC.
+    fn still_shown(lines: &str) -> bool {
+        !between(&event(lines), "2026-03-10", "2026-03-24").is_empty()
+    }
+
+    #[test]
+    fn running_events_stay_until_they_end() {
+        let start = "DTSTART:20260308T220000Z";
+        for (end, expected) in [
+            ("DTEND:20260310T000001Z", true),
+            ("DTEND:20260310T000000Z", false),
+            ("DTEND;TZID=Europe/Berlin:20260310T020000", true),
+            ("DURATION:P1DT2H1S", true),
+            ("DURATION:P1DT2H", false),
+            ("DURATION:+PT26H1M", true),
+            ("DURATION:PT93601S", true),
+            ("DURATION:P1W", true),
+        ] {
+            assert_eq!(still_shown(&format!("{start}\n{end}")), expected, "{end}");
+            // The order of the properties does not matter.
+            assert_eq!(still_shown(&format!("{end}\n{start}")), expected, "{end}");
+        }
+    }
+
+    #[test]
+    fn unusable_ends_are_ignored() {
+        for end in [
+            "",
+            "DTEND:garbage",
+            "DTEND:20260301T000000Z",
+            "DTEND;VALUE=DATE:20260320",
+            "DURATION:-P30D",
+            "DURATION:P",
+            "DURATION:PT",
+            "DURATION:P30",
+            "DURATION:P1DT",
+            "DURATION:P1W2D",
+            "DURATION:PT1S1H",
+            "DURATION:P1H",
+            "DURATION:P30Dé",
+            "DURATION:P99999999999999999999999D",
+        ] {
+            assert!(
+                !still_shown(&format!("DTSTART:20260308T220000Z\n{end}")),
+                "{end}"
+            );
+            // It still shows when it starts inside the range.
+            assert!(
+                still_shown(&format!("DTSTART:20260311T220000Z\n{end}")),
+                "{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_day_end_is_exclusive() {
+        let ics = event("DTSTART;VALUE=DATE:20260308\nDTEND;VALUE=DATE:20260311");
+        assert_eq!(running(&ics, "2026-03-10"), ["03-08"]);
+        assert!(running(&ics, "2026-03-11").is_empty());
+        let ics = event("DTSTART;VALUE=DATE:20260308\nDURATION:P3D");
+        assert_eq!(running(&ics, "2026-03-10"), ["03-08"]);
+        assert!(running(&ics, "2026-03-11").is_empty());
+        for end in ["", "DTEND;VALUE=DATE:20260308", "DURATION:PT72H"] {
+            let ics = event(&format!("DTSTART;VALUE=DATE:20260308\n{end}"));
+            assert_eq!(running(&ics, "2026-03-08"), ["03-08"], "{end}");
+            assert!(running(&ics, "2026-03-09").is_empty(), "{end}");
+        }
+    }
+
+    #[test]
+    fn length_across_daylight_saving() {
+        // All-day events keep their calendar days (run with TZ=Europe/Berlin to see the switch).
+        for day in ["20260329", "20261025"] {
+            let ics = event(&format!("DTSTART;VALUE=DATE:{day}\nDURATION:P1D"));
+            let date = NaiveDate::parse_from_str(day, "%Y%m%d").unwrap();
+            assert_eq!(running(&ics, &date.to_string()).len(), 1);
+            let next = (date + Days::new(1)).to_string();
+            assert!(running(&ics, &next).is_empty(), "{day}");
+        }
+        // Days are wall-clock days: this one ends 2026-03-29 12:00 CEST, after only 23 hours.
+        let ics = event("DTSTART;TZID=Europe/Berlin:20260328T120000\nDURATION:P1D");
+        let ev = &parse_ics(&ics)[0];
+        let to = "2026-04-10T00:00:00Z".parse().unwrap();
+        let shown = |from: &str| !occurrences(ev, from.parse().unwrap(), to, &mut 10).is_empty();
+        assert!(shown("2026-03-29T09:59:59Z"));
+        assert!(!shown("2026-03-29T10:00:00Z"));
+    }
+
+    #[test]
+    fn running_recurring_events() {
+        let master = "UID:a\nDTSTART:20260223T090000Z\nRRULE:FREQ=WEEKLY;COUNT=4\nDURATION:P8D";
+        // 03-02 ends on 03-10, 03-09 runs, 03-16 is upcoming.
+        assert_eq!(
+            between(&event(master), "2026-03-10", "2026-03-24"),
+            ["2026-03-02T09:00", "2026-03-09T09:00", "2026-03-16T09:00"]
+        );
+        let excluded = event(&format!("{master}\nEXDATE:20260302T090000Z"));
+        let moved = event(
+            "UID:a\nRECURRENCE-ID:20260309T090000Z\nDTSTART:20260301T090000Z\n\
+             DTEND:20260312T090000Z",
+        );
+        assert_eq!(
+            between(&format!("{excluded}{moved}"), "2026-03-10", "2026-03-24"),
+            ["2026-03-01T09:00", "2026-03-16T09:00"]
+        );
+        let all_day = event(
+            "DTSTART;VALUE=DATE:20260301\nDTEND;VALUE=DATE:20260304\nRRULE:FREQ=WEEKLY;COUNT=3",
+        );
+        assert_eq!(running(&all_day, "2026-03-10"), ["03-08", "03-15"]);
+        assert_eq!(running(&all_day, "2026-03-11"), ["03-15"]);
+        // An instance that started long ago is still found.
+        let long = event("DTSTART:20250101T090000Z\nRRULE:FREQ=YEARLY;COUNT=2\nDURATION:P500D");
+        assert_eq!(
+            between(&long, "2026-03-10", "2026-03-24"),
+            ["2025-01-01T09:00", "2026-01-01T09:00"]
+        );
+    }
+
+    #[test]
+    fn giant_durations_are_bounded() {
+        for end in [
+            "DURATION:P4294967295W",
+            "DURATION:P18446744073709551615D",
+            "DURATION:PT18446744073709551615H",
+            "DURATION:P99999999DT99999999999999H99999999999999999M9S",
+            "DTEND:99991231T235959Z",
+        ] {
+            for start in ["00010101T000000Z", "99991231T000000Z"] {
+                for rrule in ["", "RRULE:FREQ=DAILY"] {
+                    still_shown(&format!("DTSTART:{start}\n{rrule}\n{end}"));
+                }
+            }
+        }
+        let ics = event("DTSTART:00010101T000000Z\nRRULE:FREQ=DAILY\nDURATION:P999999999W");
+        let from = "2026-01-01T00:00:00Z".parse().unwrap();
+        let mut budget = 100;
+        let found = occurrences(&parse_ics(&ics)[0], from, from, &mut budget);
+        assert!(found.len() <= 100);
+        assert_eq!(budget, 0);
+        let mut budget = FEED_BUDGET;
+        let found = occurrences(&parse_ics(&ics)[0], from, from, &mut budget);
+        assert!(found.len() <= MAX_PER_EVENT as usize + 1);
     }
 }

@@ -16,6 +16,8 @@
 - `GET /metrics` Prometheus endpoint (request counts and durations, service up/latency, upstream errors, process stats, build info). Requires `HOMEDECK_TOKEN` when set.
 
 ### Fixed
+- Calendar: events that started earlier stay listed under today while they still run (`DTEND`,
+  `DURATION`), also recurring and moved instances.
 - Calendar: recurring events respect `BYDAY`/`WKST`, `EXDATE`, moved and cancelled instances
   (`RECURRENCE-ID`, `STATUS:CANCELLED`) and `TZID` time zones. Recurring `Z` times now stay fixed in UTC,
   and events in a skipped daylight saving hour are no longer dropped.
